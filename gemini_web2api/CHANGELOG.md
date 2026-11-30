@@ -1,3 +1,14 @@
+## [4.35.3-dev] - 2026-11-30
+
+### Fixed
+- Hardened request cancellation across Gemini retry waits and WebChannel bootstrap/token refresh so canceled requests stop promptly and do not start unnecessary upstream attempts.
+- Hardened tool-call fence parsing to fail safely on malformed or incomplete tool-call blocks instead of silently treating them as ordinary text.
+- Expanded transport-level and lifecycle regression coverage for retry cancellation, WebChannel bootstrap, partial streamed output, and tool-call follow-up handling.
+
+### Notes
+- Development image built from Candidate B commit `fe2836b`; this release updates the add-on version and publishes a multi-architecture GHCR image.
+- HAOS/TX3 deployment is not included; update the add-on manually after verifying the published image.
+
 ## [4.35.2-dev] - 2026-11-27
 
 ### Added
