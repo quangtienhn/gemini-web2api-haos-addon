@@ -14,6 +14,7 @@ package app
 // first video in the window + 5 h. Read-only: no generation, no quota used.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -93,7 +94,7 @@ func videoQuotaFor(a CookieAccount, now time.Time, lookback time.Duration) accou
 	sapisid := extractSAPISID(a.Cookie)
 	var xsrf string
 	err := viaSlot(a, func(proxyURL string) (err error) {
-		xsrf, err = getXSRF(a.Cookie, a.AuthUser, proxyURL)
+		xsrf, err = getXSRF(context.Background(), a.Cookie, a.AuthUser, proxyURL)
 		return err
 	})
 	if err != nil {

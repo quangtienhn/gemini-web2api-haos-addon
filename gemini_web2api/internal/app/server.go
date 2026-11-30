@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,9 +138,9 @@ func rejectUnsupported(req map[string]interface{}, messages []map[string]interfa
 }
 
 // callGemini is the Gemini call seam; tests may replace it.
-var callGemini = func(prompt, latest string, mc ModelConfig, tools []map[string]interface{},
+var callGemini = func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{},
 	images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
-	res, err := streamGenerateWithFiles(prompt, latest, mc, images, onDelta, onReasoning, trace)
+	res, err := streamGenerateWithFiles(ctx, prompt, latest, mc, images, onDelta, onReasoning, trace)
 	if err != nil {
 		// res Ã©ÂÅ¾ nilÃ¯Â¼Å¡Ã¥Â¤Â±Ã¨Â´Â¥Ã¦â€”Â¶Ã¥Â®Æ’Ã¥ÂÂªÃ¥Â¸Â¦Ã¥Â½â€™Ã¥Â±Å¾Ã¯Â¼Ë†Ã¥â€œÂªÃ¤Â¸ÂªÃ¥ÂÂ· / Ã¥â€œÂªÃ¤Â¸ÂªÃ¥â€¡ÂºÃ¥ÂÂ£Ã¯Â¼â€°Ã¯Â¼Å’Ã§Â»â„¢ recordRequest Ã§â€Â¨
 		return "", nil, res, err
@@ -176,24 +177,25 @@ var callGemini = func(prompt, latest string, mc ModelConfig, tools []map[string]
 	if len(res.Artifacts) > 0 {
 		var toolCalls []ToolCall
 		if len(tools) > 0 {
-			text, toolCalls = parseToolCalls(text)
+			var parseErr error
+			text, toolCalls, parseErr = parseToolCalls(text)
+			if parseErr != nil {
+				return "", nil, res, fmt.Errorf("upstream returned unparseable tool_call block: %w", parseErr)
+			}
 		}
 		return appendArtifactMarkdown(text, res.Artifacts), toolCalls, res, nil
 	}
 	if text == "" {
-		// Ã¤Â¸Å Ã¦Â¸Â¸Ã¦â€¹â€™Ã§Â»ÂÃ¦â€”Â¶Ã¥ÂÂªÃ¥â€ºÅ¾Ã¤Â¸â‚¬Ã¤Â¸ÂªÃ§Â»â€œÃ¦ÂÅ¸Ã¥Â¸Â§Ã£â‚¬ÂÃ¦Â²Â¡Ã¦Å“â€°Ã¥â€ â€¦Ã¥Â®Â¹Ã¥Â¸Â§Ã¯Â¼Ë†Ã¥Â®Å¾Ã¦Âµâ€¹Ã¨Â¢Â«Ã¦â€¹â€™Ã¦â€”Â¶ raw Ã¤Â»â€¦ 216
-		// Ã¥Â­â€”Ã¨Å â€šÃ¯Â¼â€°Ã£â‚¬â€šÃ¨Â¿â„¢Ã§Â§ÂÃ¦Æ’â€¦Ã¥â€ ÂµÃ¥Â¿â€¦Ã©Â¡Â»Ã¦Å Â¥Ã©â€â„¢Ã¯Â¼Å¡Ã¤Â»Â¥Ã¥â€°ÂÃ¤Â¼Å¡Ã¥Â½â€œÃ¦Ë†ÂÃ§Â©ÂºÃ¥â€ºÅ¾Ã¥Â¤ÂÃ¨Â¿â€Ã¥â€ºÅ¾ 200 + content:nullÃ¯Â¼Å’
-		// Ã¥Â®Â¢Ã¦Ë†Â·Ã§Â«Â¯Ã§Å“â€¹Ã¤Â¸ÂÃ¥â€¡ÂºÃ¨Â¯Â·Ã¦Â±â€šÃ¥â€¦Â¶Ã¥Â®Å¾Ã¥Â¤Â±Ã¨Â´Â¥Ã¤Âºâ€ Ã£â‚¬â€š
-		// Ã¦Â³Â¨Ã¦â€žÂÃ¤Â¸ÂÃ¨Æ’Â½Ã§â€Â¨ BardErrorInfo Ã¥Ë†Â¤Ã©â€â„¢ Ã¢â‚¬â€Ã¢â‚¬â€ Ã¦Â­Â£Ã¥Â¸Â¸Ã¥â€œÂÃ¥Âºâ€Ã§Å¡â€žÃ§Â»â€œÃ¦ÂÅ¸Ã¥Â¸Â§Ã©â€¡Å’Ã¤Â¹Å¸Ã¥Â¸Â¦Ã¨Â¿â„¢Ã¤Â¸ÂªÃ§Â ÂÃ£â‚¬â€š
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
 	var toolCalls []ToolCall
 	if len(tools) > 0 {
-		text, toolCalls = parseToolCalls(text)
+		var parseErr error
+		text, toolCalls, parseErr = parseToolCalls(text)
+		if parseErr != nil {
+			return "", nil, res, fmt.Errorf("upstream returned unparseable tool_call block: %w", parseErr)
+		}
 	}
-	// Ã¥â€ºÅ¾Ã¥Â¤ÂÃ¥ÂÂªÃ¦Å“â€°Ã¤Â¸â‚¬Ã¤Â¸ÂªÃ¨Â§Â£Ã¦Å¾ÂÃ¤Â¸ÂÃ¤Âºâ€ Ã§Å¡â€ž ```tool_call``` Ã¥â€ºÂ´Ã¦Â ÂÃ¯Â¼Ë†JSON Ã¥â€ â„¢Ã¥ÂÂ / Ã¦Â²Â¡Ã¦Å“â€°Ã¥Â·Â¥Ã¥â€¦Â·Ã¥ÂÂÃ¯Â¼â€°Ã¦â€”Â¶Ã¯Â¼Å’
-	// parseToolCalls Ã¥â€°Â¥Ã¦Å½â€°Ã¥â€ºÂ´Ã¦Â ÂÃ¥ÂÅ½Ã¦Â­Â£Ã¦â€“â€¡Ã¤Â¸ÂºÃ§Â©ÂºÃ£â‚¬ÂÃ¤Â¹Å¸Ã¦Â²Â¡Ã¦Å“â€°Ã¨Â°Æ’Ã§â€Â¨Ã£â‚¬â€šÃ¨Â·Å¸ callGeminiConv Ã¤Â¸â‚¬Ã¦Â Â·Ã¦Å Â¥Ã©â€â„¢Ã¯Â¼Å’
-	// Ã¤Â¸ÂÃ¨Æ’Â½Ã¥â€ºÅ¾ 200 + content:null Ã¤Â¸â€Ã¤Â¸ÂÃ¥Â¸Â¦ tool_calls Ã¢â‚¬â€Ã¢â‚¬â€ Ã¥Â®Â¢Ã¦Ë†Â·Ã§Â«Â¯Ã§Å“â€¹Ã¤Â¸ÂÃ¥â€¡ÂºÃ¨Â¯Â·Ã¦Â±â€šÃ¥â€¦Â¶Ã¥Â®Å¾Ã¥Â¤Â±Ã¨Â´Â¥Ã¤Âºâ€ Ã£â‚¬â€š
 	if text == "" && len(toolCalls) == 0 {
 		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (raw %d bytes)", len(res.Raw))
 	}
@@ -358,9 +360,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var res *StreamResult
 	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
 		// Ã¥Â¤Å¡Ã¨Â½Â®Ã¯Â¼Å¡Ã¦Å’â€°Ã¥Å½â€ Ã¥ÂÂ²Ã¥â€°ÂÃ§Â¼â‚¬Ã¨Â¯â€ Ã¥Ë†Â«Ã§Â»Â­Ã¦Å½Â¥Ã¯Â¼Å’Ã¥â€˜Â½Ã¤Â¸Â­Ã¥Â°Â±Ã¥ÂÂªÃ¥Ââ€˜Ã¦â€“Â°Ã¦Â¶Ë†Ã¦ÂÂ¯Ã£â‚¬ÂÃ¥Å½â€ Ã¥ÂÂ²Ã§â€¢â„¢Ã¦Å“ÂÃ¥Å Â¡Ã§Â«Â¯Ã£â‚¬â€šÃ¥Â¸Â¦ tools Ã¤Â¹Å¸Ã¨ÂµÂ°Ã¨Â¿â„¢Ã¦ÂÂ¡Ã£â‚¬â€š
-		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, trace, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
+		text, toolCalls, res, err = callGeminiConv(r.Context(), messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, trace, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, onReasoning, trace)
+		text, toolCalls, res, err = callGemini(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, onReasoning, trace)
 	}
 	ka.Stop() // Ã¤Â¹â€¹Ã¥ÂÅ½Ã§Å¡â€žÃ¦â€Â¶Ã¥Â°Â¾Ã¥â€ºÅ¾Ã¥Ë†Â°Ã¥Ââ€¢ goroutine Ã¥â€ â„¢Ã¯Â¼â€ºStarted() Ã¤Â¹Å¸Ã¨Â¦ÂÃ¥Å“Â¨Ã¤Â¿ÂÃ¦Â´Â»Ã¥ÂÅ“Ã¤Â¸â€¹Ã¥ÂÅ½Ã¥â€ ÂÃ§Å“â€¹
 	if err != nil {
@@ -704,9 +706,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	var toolCalls []ToolCall
 	var res *StreamResult
 	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
-		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, nil, trace, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
+		text, toolCalls, res, err = callGeminiConv(r.Context(), messages, modelCfg, tools, req["tool_choice"], onDelta, nil, trace, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, nil, trace)
+		text, toolCalls, res, err = callGemini(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, nil, trace)
 	}
 	ka.Stop()
 	if err != nil {

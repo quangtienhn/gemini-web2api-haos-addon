@@ -86,19 +86,24 @@ func TestTraceMatrixRetriesAndEmptyFrames(t *testing.T) {
 	tr := newRequestTrace("chat.completions", "m", true)
 	tr.MarkUpstreamRequestStart()
 	tr.AddEmptyFrame()
-	tr.AddRetry("attempt_1_empty_frame", 2*time.Millisecond)
+	tr.FinishAttempt(200, "empty_frame", "attempt_1_empty_frame", 2*time.Millisecond)
 	tr.MarkUpstreamAttempt()
+	tr.FinishAttempt(200, "", "", 0)
 	tr.MarkUpstreamFinished()
 	tr.SetFinish(200, "ok", "")
 	m := tr.SnapshotMap()
 	if m["empty_frame_count"].(int) < 1 {
 		t.Fatalf("empty_frame_count")
 	}
-	if m["retry_count"].(int) < 1 {
-		t.Fatalf("retry_count")
+	if m["retry_count"].(int) != 1 {
+		t.Fatalf("retry_count=%v", m["retry_count"])
 	}
-	if m["upstream_attempts"].(int) < 2 {
-		t.Fatalf("upstream_attempts")
+	if m["upstream_attempts"].(int) != 2 {
+		t.Fatalf("upstream_attempts=%v", m["upstream_attempts"])
+	}
+	ats := m["attempt_timings"].([]map[string]interface{})
+	if len(ats) != 2 {
+		t.Fatalf("attempt_timings=%d", len(ats))
 	}
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -191,7 +192,10 @@ func requestUpscale(params, cid, cookie, sapisid, xsrf, proxyURL string, authuse
 
 // fetchUpscaledImages 对响应里每张生成图请求放大并下载。任何一张失败就整体返回错误，
 // 由调用方退回原来的下载方式（不重新生成）。
-func fetchUpscaledImages(raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, error) {
+func fetchUpscaledImages(ctx context.Context, raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cid == "" || rid == "" || xsrf == "" {
 		return nil, fmt.Errorf("缺会话 id / 回复 id / XSRF，无法请求放大")
 	}

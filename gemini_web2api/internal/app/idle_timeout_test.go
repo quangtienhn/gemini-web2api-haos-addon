@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,7 +34,7 @@ func TestReadBodyWithIdle_Fires(t *testing.T) {
 
 	var lines int
 	start := time.Now()
-	raw, _, err := readBodyWithIdle(resp.Body, func(string) error { lines++; return nil }, start, 200*time.Millisecond)
+	raw, _, err := readBodyWithIdle(context.Background(), resp.Body, func(string) error { lines++; return nil }, start, 200*time.Millisecond)
 	elapsed := time.Since(start)
 
 	if err != errIdleTimeout {
@@ -70,7 +71,7 @@ func TestReadBodyWithIdle_NoFalseTrip(t *testing.T) {
 	defer resp.Body.Close()
 
 	var lines int
-	raw, _, err := readBodyWithIdle(resp.Body, func(string) error { lines++; return nil }, time.Now(), 300*time.Millisecond)
+	raw, _, err := readBodyWithIdle(context.Background(), resp.Body, func(string) error { lines++; return nil }, time.Now(), 300*time.Millisecond)
 	if err != nil {
 		t.Fatalf("持续出帧不该出错：%v", err)
 	}
@@ -93,7 +94,7 @@ func TestReadBodyWithIdle_Disabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	raw, _, err := readBodyWithIdle(resp.Body, nil, time.Now(), 0)
+	raw, _, err := readBodyWithIdle(context.Background(), resp.Body, nil, time.Now(), 0)
 	if err != nil {
 		t.Fatalf("idle=0 不该出错：%v", err)
 	}

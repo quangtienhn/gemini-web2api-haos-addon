@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -522,17 +523,17 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 }
 
 // run 调上游；多轮开关的分流跟 /v1/chat/completions 一致。
-func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+func (g *geminiCall) run(ctx context.Context, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 	if rtCfg().MultiTurn && len(g.images) == 0 && g.modelCfg.Tool == 0 {
-		return callGeminiConv(g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning, nil,
+		return callGeminiConv(ctx, g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning, nil,
 			conversationOptions{requestScope: g.requestScope, normalizeToolIDs: true})
 	}
-	return callGemini(g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning, nil)
+	return callGemini(ctx, g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning, nil)
 }
 
 // runGeminiCall 是调上游那一步，测试里替换成桩。
-var runGeminiCall = func(g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
-	return g.run(onDelta, onReasoning)
+var runGeminiCall = func(ctx context.Context, g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+	return g.run(ctx, onDelta, onReasoning)
 }
 
 func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string) {
@@ -540,7 +541,7 @@ func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string)
 	if !ok {
 		return
 	}
-	text, calls, res, err := runGeminiCall(g, nil, nil)
+	text, calls, res, err := runGeminiCall(r.Context(), g, nil, nil)
 	if err != nil {
 		status := 502
 		if _, ok := err.(*ModelDowngradedError); ok {
@@ -684,7 +685,7 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
 	ka := startKeepalive(st.ping)
 	onDelta, onReasoning = ka.guard(onDelta), ka.guard(onReasoning)
 
-	text, calls, res, err := runGeminiCall(g, onDelta, onReasoning)
+	text, calls, res, err := runGeminiCall(r.Context(), g, onDelta, onReasoning)
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
 		status := 502

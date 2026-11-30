@@ -21,49 +21,49 @@ import (
 	"github.com/google/uuid"
 )
 
-// 新协议 processSession（Google WebChannel），开关 web_channel。
+// µû░σìÅΦ«« processSession∩╝êGoogle WebChannel∩╝ë∩╝îσ╝Çσà│ web_channelπÇé
 //
-// 后端没换，换的是传输层：上行发的还是 StreamGenerate 那个 inner 数组，下行帧里装的
-// 还是老响应那套数组（[null,[cid,rid],null,null,[[rc,[正文]…]]…]）。所以这里把下行帧
-// 包成老格式的 wrb.fr 行交给调用方，正文、思考链、模型名、降级判断、媒体取回都原样复用。
+// σÉÄτ½»µ▓íµìó∩╝îµìóτÜäµÿ»Σ╝áΦ╛ôσ▒é∩╝ÜΣ╕èΦíîσÅæτÜäΦ┐ÿµÿ» StreamGenerate ΘéúΣ╕¬ inner µò░τ╗ä∩╝îΣ╕ïΦíîσ╕ºΘçîΦúàτÜä
+// Φ┐ÿµÿ»ΦÇüσôìσ║öΘéúσÑùµò░τ╗ä∩╝ê[null,[cid,rid],null,null,[[rc,[µ¡úµûç]ΓÇª]]ΓÇª]∩╝ëπÇéµëÇΣ╗ÑΦ┐ÖΘçîµèèΣ╕ïΦíîσ╕º
+// σîàµêÉΦÇüµá╝σ╝ÅτÜä wrb.fr ΦíîΣ║ñτ╗ÖΦ░âτö¿µû╣∩╝îµ¡úµûçπÇüµÇ¥ΦÇâΘô╛πÇüµ¿íσ₧ïσÉìπÇüΘÖìτ║ºσêñµû¡πÇüσ¬ÆΣ╜ôσÅûσ¢₧Θâ╜σÄƒµá╖σñìτö¿πÇé
 //
-// 流程（host 是 geminiweb-pa.clients6.google.com）：
-//  1. 握手 POST count=0：拿 gsessionid（响应头）和 SID（响应体）。鉴权在这一步绑到会话上：
-//     $httpHeaders 里的 API key、模型头、SAPISIDHASH，加上这条请求本身带的 cookie。
-//  2. 下行 GET 长轮询：帧是「长度\n JSON」首尾相接。服务端约 60 秒空闲就关，要带 AID 重连。
-//  3. 上行 POST：ofs=0 发 inner（正文槽留空）；下行回了确认后隔 wcPromptGap 发 ofs=1 正文；
-//     看到「生成完毕」标记后发 ofs=2 收尾，服务端发完剩余帧（标题等）再给结束帧
-//     [null,null,null,[]]。
+// µ╡üτ¿ï∩╝êhost µÿ» geminiweb-pa.clients6.google.com∩╝ë∩╝Ü
+//  1. µÅíµëï POST count=0∩╝Üµï┐ gsessionid∩╝êσôìσ║öσñ┤∩╝ëσÆî SID∩╝êσôìσ║öΣ╜ô∩╝ëπÇéΘë┤µ¥âσ£¿Φ┐ÖΣ╕Çµ¡Ñτ╗æσê░Σ╝ÜΦ»¥Σ╕è∩╝Ü
+//     $httpHeaders ΘçîτÜä API keyπÇüµ¿íσ₧ïσñ┤πÇüSAPISIDHASH∩╝îσèáΣ╕èΦ┐Öµ¥íΦ»╖µ▒éµ£¼Φ║½σ╕ªτÜä cookieπÇé
+//  2. Σ╕ïΦíî GET Θò┐Φ╜«Φ»ó∩╝Üσ╕ºµÿ»πÇîΘò┐σ║ª\n JSONπÇìΘªûσ░╛τ¢╕µÄÑπÇéµ£ìσèíτ½»τ║ª 60 τºÆτ⌐║Θù▓σ░▒σà│∩╝îΦªüσ╕ª AID ΘçìΦ┐₧πÇé
+//  3. Σ╕èΦíî POST∩╝Üofs=0 σÅæ inner∩╝êµ¡úµûçµº╜τòÖτ⌐║∩╝ë∩╝¢Σ╕ïΦíîσ¢₧Σ║åτí«Φ«ñσÉÄΘÜö wcPromptGap σÅæ ofs=1 µ¡úµûç∩╝¢
+//     τ£ïσê░πÇîτöƒµêÉσ«îµ»òπÇìµáçΦ«░σÉÄσÅæ ofs=2 µö╢σ░╛∩╝îµ£ìσèíτ½»σÅæσ«îσë⌐Σ╜Öσ╕º∩╝êµáçΘóÿτ¡ë∩╝ëσåìτ╗Öτ╗ôµ¥ƒσ╕º
+//     [null,null,null,[]]πÇé
 //
-// 实测判据（2026-11-02，登录号逐项对照）：
-//   - ofs=2 紧跟正文发：有会话 id 和标题、没有正文——它是收尾信号，必须等生成完毕。
-//   - 握手 $httpHeaders 带 SAPISIDHASH 而握手请求不带 cookie：status 16「缺凭证」。
-//     所以授权头只在有 cookie 时加，cookie 每一步都带。
-//   - 不声明 X-WebChannel-Content-Type: application/json+protobuf：400「Root element must be
-//     a message」，服务端按 proto3 JSON 解析，JSPB 数组被拒。
-//   - GET 不带凭证、不带 SAPISIDHASH 都不影响结果。
-//   - ofs=0 之后立即发正文：多数只回会话 id 和 rid、不生成，见 wcPromptGap。
+// σ«₧µ╡ïσêñµì«∩╝ê2026-11-02∩╝îτÖ╗σ╜òσÅ╖ΘÇÉΘí╣σ»╣τàº∩╝ë∩╝Ü
+//   - ofs=2 τ┤ºΦ╖ƒµ¡úµûçσÅæ∩╝Üµ£ëΣ╝ÜΦ»¥ id σÆîµáçΘóÿπÇüµ▓íµ£ëµ¡úµûçΓÇöΓÇöσ«âµÿ»µö╢σ░╛Σ┐íσÅ╖∩╝îσ┐àΘí╗τ¡ëτöƒµêÉσ«îµ»òπÇé
+//   - µÅíµëï $httpHeaders σ╕ª SAPISIDHASH ΦÇîµÅíµëïΦ»╖µ▒éΣ╕ìσ╕ª cookie∩╝Üstatus 16πÇîτ╝║σç¡Φ»üπÇìπÇé
+//     µëÇΣ╗ÑµÄêµ¥âσñ┤σÅ¬σ£¿µ£ë cookie µù╢σèá∩╝îcookie µ»ÅΣ╕Çµ¡ÑΘâ╜σ╕ªπÇé
+//   - Σ╕ìσú░µÿÄ X-WebChannel-Content-Type: application/json+protobuf∩╝Ü400πÇîRoot element must be
+//     a messageπÇì∩╝îµ£ìσèíτ½»µîë proto3 JSON Φºúµ₧É∩╝îJSPB µò░τ╗äΦó½µïÆπÇé
+//   - GET Σ╕ìσ╕ªσç¡Φ»üπÇüΣ╕ìσ╕ª SAPISIDHASH Θâ╜Σ╕ìσ╜▒σôìτ╗ôµ₧£πÇé
+//   - ofs=0 Σ╣ïσÉÄτ½ïσì│σÅæµ¡úµûç∩╝ÜσñÜµò░σÅ¬σ¢₧Σ╝ÜΦ»¥ id σÆî ridπÇüΣ╕ìτöƒµêÉ∩╝îΦºü wcPromptGapπÇé
 //
-// 覆盖范围：单轮这条路（streamGenerateOnce），实测文本（3.6 Flash / 3.1 Pro / Flash-Lite，
-// 流式和非流式）、看图、生图、匿名都通。多轮续接（conversation.go）仍走老端点。
-// 已知限制：扩展思考没切成功——模型头字段 16 照发，回报仍是「3.1 Pro」而不是「3.1 Pro High」。
-// 音乐、视频没测。
-const wcEndpoint = "https://geminiweb-pa.clients6.google.com/v1/processSession"
+// Φªåτ¢ûΦîâσ¢┤∩╝ÜσìòΦ╜«Φ┐Öµ¥íΦ╖»∩╝êstreamGenerateOnce∩╝ë∩╝îσ«₧µ╡ïµûçµ£¼∩╝ê3.6 Flash / 3.1 Pro / Flash-Lite∩╝î
+// µ╡üσ╝ÅσÆîΘ¥₧µ╡üσ╝Å∩╝ëπÇüτ£ïσ¢╛πÇüτöƒσ¢╛πÇüσî┐σÉìΘâ╜ΘÇÜπÇéσñÜΦ╜«τ╗¡µÄÑ∩╝êconversation.go∩╝ëΣ╗ìΦ╡░ΦÇüτ½»τé╣πÇé
+// σ╖▓τƒÑΘÖÉσê╢∩╝Üµë⌐σ▒òµÇ¥ΦÇâµ▓íσêçµêÉσèƒΓÇöΓÇöµ¿íσ₧ïσñ┤σ¡ùµ«╡ 16 τàºσÅæ∩╝îσ¢₧µèÑΣ╗ìµÿ»πÇî3.1 ProπÇìΦÇîΣ╕ìµÿ»πÇî3.1 Pro HighπÇìπÇé
+// Θƒ│Σ╣ÉπÇüΦºåΘóæµ▓íµ╡ïπÇé
+var wcEndpoint = "https://geminiweb-pa.clients6.google.com/v1/processSession"
 
-// wcAckWait 是等 ofs=0 确认的上限，到点没等到也照发正文。
+// wcAckWait µÿ»τ¡ë ofs=0 τí«Φ«ñτÜäΣ╕èΘÖÉ∩╝îσê░τé╣µ▓íτ¡ëσê░Σ╣ƒτàºσÅæµ¡úµûçπÇé
 const wcAckWait = 3 * time.Second
 
-// wcPromptGap 是收到 ofs=0 确认之后、发正文之前再等的时间。
+// wcPromptGap µÿ»µö╢σê░ ofs=0 τí«Φ«ñΣ╣ïσÉÄπÇüσÅæµ¡úµûçΣ╣ïσëìσåìτ¡ëτÜäµù╢Θù┤πÇé
 //
-// 确认只说明收到了，不说明会话准备好了：确认后立即发正文，同一个号连续实测约 6 次只成 1 次，
-// 其余只回会话 id 和 rid、不生成，或回一句通用失败文案；隔 500ms 连续 5 次全成。浏览器在用户
-// 打字时就先发 ofs=0，正文通常隔几秒才到，所以这个间隔本来就在。
+// τí«Φ«ñσÅ¬Φ»┤µÿÄµö╢σê░Σ║å∩╝îΣ╕ìΦ»┤µÿÄΣ╝ÜΦ»¥σçåσñçσÑ╜Σ║å∩╝Üτí«Φ«ñσÉÄτ½ïσì│σÅæµ¡úµûç∩╝îσÉîΣ╕ÇΣ╕¬σÅ╖Φ┐₧τ╗¡σ«₧µ╡ïτ║ª 6 µ¼íσÅ¬µêÉ 1 µ¼í∩╝î
+// σà╢Σ╜ÖσÅ¬σ¢₧Σ╝ÜΦ»¥ id σÆî ridπÇüΣ╕ìτöƒµêÉ∩╝îµêûσ¢₧Σ╕ÇσÅÑΘÇÜτö¿σñ▒Φ┤Ñµûçµíê∩╝¢ΘÜö 500ms Φ┐₧τ╗¡ 5 µ¼íσà¿µêÉπÇéµ╡ÅΦºêσÖ¿σ£¿τö¿µê╖
+// µëôσ¡ùµù╢σ░▒σàêσÅæ ofs=0∩╝îµ¡úµûçΘÇÜσ╕╕ΘÜöσçáτºÆµëìσê░∩╝îµëÇΣ╗ÑΦ┐ÖΣ╕¬Θù┤ΘÜöµ£¼µ¥Ñσ░▒σ£¿πÇé
 const wcPromptGap = 500 * time.Millisecond
 
-// wcRequest 是一次新协议请求需要的全部输入。
+// wcRequest µÿ»Σ╕Çµ¼íµû░σìÅΦ««Φ»╖µ▒éΘ£ÇΦªüτÜäσà¿Θâ¿Φ╛ôσàÑπÇé
 type wcRequest struct {
-	Inner    []interface{} // ofs=0 发的 inner，正文槽留空
-	Prompt   string        // ofs=1 发的正文
+	Inner    []interface{} // ofs=0 σÅæτÜä inner∩╝îµ¡úµûçµº╜τòÖτ⌐║
+	Prompt   string        // ofs=1 σÅæτÜäµ¡úµûç
 	HexID    string
 	Mode     int
 	Think    int
@@ -72,9 +72,9 @@ type wcRequest struct {
 	AuthUser int
 }
 
-// wcStatusError 是服务端在下行帧里给的错误（{"__sm__":{"status":…}}）。
+// wcStatusError µÿ»µ£ìσèíτ½»σ£¿Σ╕ïΦíîσ╕ºΘçîτ╗ÖτÜäΘöÖΦ»»∩╝ê{"__sm__":{"status":ΓÇª}}∩╝ëπÇé
 type wcStatusError struct {
-	Code int // google.rpc.Code（16=UNAUTHENTICATED）或 HTTP 状态码（400）
+	Code int // google.rpc.Code∩╝ê16=UNAUTHENTICATED∩╝ëµêû HTTP τè╢µÇüτáü∩╝ê400∩╝ë
 	Msg  string
 }
 
@@ -82,8 +82,8 @@ func (e *wcStatusError) Error() string {
 	return fmt.Sprintf("processSession status %d: %s", e.Code, e.Msg)
 }
 
-// httpStatus 把下行错误映射成 HTTP 状态，给上层重试和 cookie 健康度用。
-// 只有 16（缺凭证/凭证无效）算 cookie 的错；7（没认出 API key）是我们的问题，不能记到号头上。
+// httpStatus µèèΣ╕ïΦíîΘöÖΦ»»µÿáσ░äµêÉ HTTP τè╢µÇü∩╝îτ╗ÖΣ╕èσ▒éΘçìΦ»òσÆî cookie σüÑσ║╖σ║ªτö¿πÇé
+// σÅ¬µ£ë 16∩╝êτ╝║σç¡Φ»ü/σç¡Φ»üµùáµòê∩╝ëτ«ù cookie τÜäΘöÖ∩╝¢7∩╝êµ▓íΦ«ñσç║ API key∩╝ëµÿ»µêæΣ╗¼τÜäΘù«Θóÿ∩╝îΣ╕ìΦâ╜Φ«░σê░σÅ╖σñ┤Σ╕èπÇé
 func (e *wcStatusError) httpStatus() int {
 	switch e.Code {
 	case 16:
@@ -96,7 +96,7 @@ func (e *wcStatusError) httpStatus() int {
 
 // --- API key ---
 
-// 页面 WIZ 里的 d2zJAe。跟登录态无关（匿名页和登录页是同一个），按出口缓存不必要，全局一份。
+// Θí╡Θ¥ó WIZ ΘçîτÜä d2zJAeπÇéΦ╖ƒτÖ╗σ╜òµÇüµùáσà│∩╝êσî┐σÉìΘí╡σÆîτÖ╗σ╜òΘí╡µÿ»σÉîΣ╕ÇΣ╕¬∩╝ë∩╝îµîëσç║σÅúτ╝ôσ¡ÿΣ╕ìσ┐àΦªü∩╝îσà¿σ▒ÇΣ╕ÇΣ╗╜πÇé
 var wcKeyRe = regexp.MustCompile(`"d2zJAe":"(AIza[0-9A-Za-z_-]{35})"`)
 
 const wcKeyTTL = 6 * time.Hour
@@ -107,34 +107,61 @@ var (
 	wcKeyAt time.Time
 )
 
-func webChannelAPIKey(proxyURL string) (string, error) {
-	wcKeyMu.Lock()
-	defer wcKeyMu.Unlock()
-	if wcKey != "" && time.Since(wcKeyAt) < wcKeyTTL {
-		return wcKey, nil
+func webChannelAPIKey(ctx context.Context, proxyURL string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	body, err := fetchAppPage("", 0, proxyURL)
+	wcKeyMu.Lock()
+	if wcKey != "" && time.Since(wcKeyAt) < wcKeyTTL {
+		k := wcKey
+		wcKeyMu.Unlock()
+		return k, nil
+	}
+	wcKeyMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	body, err := fetchAppPage(ctx, "", 0, proxyURL)
 	if err != nil {
-		if wcKey != "" {
-			return wcKey, nil // 抓页失败先用旧的，key 很少变
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
 		}
-		return "", fmt.Errorf("取 processSession API key: %w", err)
+		wcKeyMu.Lock()
+		stale := wcKey
+		wcKeyMu.Unlock()
+		if stale != "" {
+			return stale, nil
+		}
+		return "", fmt.Errorf("σÅû processSession API key: %w", err)
 	}
 	m := wcKeyRe.FindSubmatch(body)
 	if m == nil {
-		if wcKey != "" {
-			return wcKey, nil
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
 		}
-		return "", errors.New("取 processSession API key: 页面里没有 d2zJAe")
+		wcKeyMu.Lock()
+		stale := wcKey
+		wcKeyMu.Unlock()
+		if stale != "" {
+			return stale, nil
+		}
+		return "", errors.New("σÅû processSession API key: Θí╡Θ¥óΘçîµ▓íµ£ë d2zJAe")
 	}
+	if cerr := ctx.Err(); cerr != nil {
+		return "", cerr
+	}
+	wcKeyMu.Lock()
 	wcKey, wcKeyAt = string(m[1]), time.Now()
-	return wcKey, nil
+	k := wcKey
+	wcKeyMu.Unlock()
+	return k, nil
 }
 
-// --- 请求头 ---
+// --- Φ»╖µ▒éσñ┤ ---
 
-// wcModelHeaderBin 是 x-goog-ext-525001261-jspb 的 proto 版：JSPB 数组下标 n ↔ proto 字段 n+1。
-// 字段 1=1、5=hex、15=mode、16=think。跟老协议一样，服务端选模型认这个头不认 payload。
+// wcModelHeaderBin µÿ» x-goog-ext-525001261-jspb τÜä proto τëê∩╝ÜJSPB µò░τ╗äΣ╕ïµáç n Γåö proto σ¡ùµ«╡ n+1πÇé
+// σ¡ùµ«╡ 1=1πÇü5=hexπÇü15=modeπÇü16=thinkπÇéΦ╖ƒΦÇüσìÅΦ««Σ╕Çµá╖∩╝îµ£ìσèíτ½»ΘÇëµ¿íσ₧ïΦ«ñΦ┐ÖΣ╕¬σñ┤Σ╕ìΦ«ñ payloadπÇé
 func wcModelHeaderBin(hexID string, mode, think int) string {
 	var b []byte
 	b = append(b, 0x08, 0x01)
@@ -162,9 +189,9 @@ func appendVarint(b []byte, v uint64) []byte {
 	return append(b, byte(v))
 }
 
-// wcHTTPHeaders 是握手 URL 里 $httpHeaders 的值（"K:V\r\n" 拼接）。
-// 授权头只在有 cookie 时加：带授权头不带 cookie 服务端判「缺凭证」（见文件头）。
-// 新协议的 host 带不了 /u/N 路径，选号靠 X-Goog-AuthUser（浏览器抓包如此）。
+// wcHTTPHeaders µÿ»µÅíµëï URL Θçî $httpHeaders τÜäσÇ╝∩╝ê"K:V\r\n" µï╝µÄÑ∩╝ëπÇé
+// µÄêµ¥âσñ┤σÅ¬σ£¿µ£ë cookie µù╢σèá∩╝Üσ╕ªµÄêµ¥âσñ┤Σ╕ìσ╕ª cookie µ£ìσèíτ½»σêñπÇîτ╝║σç¡Φ»üπÇì∩╝êΦºüµûçΣ╗╢σñ┤∩╝ëπÇé
+// µû░σìÅΦ««τÜä host σ╕ªΣ╕ìΣ║å /u/N Φ╖»σ╛ä∩╝îΘÇëσÅ╖Θ¥á X-Goog-AuthUser∩╝êµ╡ÅΦºêσÖ¿µèôσîàσªéµ¡ñ∩╝ëπÇé
 func wcHTTPHeaders(apiKey string, r wcRequest) string {
 	var b strings.Builder
 	add := func(k, v string) { b.WriteString(k + ":" + v + "\r\n") }
@@ -196,8 +223,8 @@ type wcResp struct {
 	body      io.ReadCloser
 }
 
-// wcSend 发一条请求。跟 doGeminiRequest 同一套出口规则：配了代理走 stdlib，直连走 tls-client。
-func wcSend(ctx context.Context, method, u, body, cookie, proxyURL string) (*wcResp, error) {
+// wcSend σÅæΣ╕Çµ¥íΦ»╖µ▒éπÇéΦ╖ƒ doGeminiRequest σÉîΣ╕ÇσÑùσç║σÅúΦºäσêÖ∩╝ÜΘàìΣ║åΣ╗úτÉåΦ╡░ stdlib∩╝îτ¢┤Φ┐₧Φ╡░ tls-clientπÇé
+var wcSend = func(ctx context.Context, method, u, body, cookie, proxyURL string) (*wcResp, error) {
 	headers := map[string]string{
 		"Accept":          "*/*",
 		"Accept-Language": "en-US,en;q=0.9",
@@ -246,9 +273,9 @@ func wcSend(ctx context.Context, method, u, body, cookie, proxyURL string) (*wcR
 		resp.Header.Get("X-HTTP-Session-Id"), resp.Body}, nil
 }
 
-// wcRedactErr 去掉连接层错误里 URL 的查询串。stdlib 和 fhttp 的 Do 失败时返回 *url.Error，
-// Error() 会带完整 URL：握手 URL 的 $httpHeaders 里有 SAPISIDHASH 和 API key，上下行 URL 里有
-// 会话 id，原样上抛会进日志、请求记录和返回给客户端的错误信息。保留 Err，超时判断不受影响。
+// wcRedactErr σÄ╗µÄëΦ┐₧µÄÑσ▒éΘöÖΦ»»Θçî URL τÜäµƒÑΦ»óΣ╕▓πÇéstdlib σÆî fhttp τÜä Do σñ▒Φ┤Ñµù╢Φ┐öσ¢₧ *url.Error∩╝î
+// Error() Σ╝Üσ╕ªσ«îµò┤ URL∩╝ÜµÅíµëï URL τÜä $httpHeaders Θçîµ£ë SAPISIDHASH σÆî API key∩╝îΣ╕èΣ╕ïΦíî URL Θçîµ£ë
+// Σ╝ÜΦ»¥ id∩╝îσÄƒµá╖Σ╕èµè¢Σ╝ÜΦ┐¢µùÑσ┐ùπÇüΦ»╖µ▒éΦ«░σ╜òσÆîΦ┐öσ¢₧τ╗Öσ«óµê╖τ½»τÜäΘöÖΦ»»Σ┐íµü»πÇéΣ┐¥τòÖ Err∩╝îΦ╢àµù╢σêñµû¡Σ╕ìσÅùσ╜▒σôìπÇé
 func wcRedactErr(err error) error {
 	ue, ok := err.(*url.Error)
 	if !ok {
@@ -261,19 +288,19 @@ func wcRedactErr(err error) error {
 	return &cp
 }
 
-// --- 帧 ---
+// --- σ╕º ---
 
-// wcItem 是下行帧里的一项 [id, payload]。
+// wcItem µÿ»Σ╕ïΦíîσ╕ºΘçîτÜäΣ╕ÇΘí╣ [id, payload]πÇé
 type wcItem struct {
 	ID      int64
 	Payload json.RawMessage
 }
 
-// wcReadFrames 从 r 里逐帧读出 [id,payload] 项交给 fn，fn 返回 false 就停。
+// wcReadFrames Σ╗Ä r ΘçîΘÇÉσ╕ºΦ»╗σç║ [id,payload] Θí╣Σ║ñτ╗Ö fn∩╝îfn Φ┐öσ¢₧ false σ░▒σü£πÇé
 //
-// 帧格式是「长度\n JSON」首尾相接、没有分隔符。长度按 JS 字符串长度计（UTF-16 码元），
-// 跟 Go 的字节数对不上，所以不按长度切：长度当一个 JSON 数字读掉，后面紧跟的就是一个完整
-// JSON 值，json.Decoder 能自己找到边界。
+// σ╕ºµá╝σ╝Åµÿ»πÇîΘò┐σ║ª\n JSONπÇìΘªûσ░╛τ¢╕µÄÑπÇüµ▓íµ£ëσêåΘÜöτ¼ªπÇéΘò┐σ║ªµîë JS σ¡ùτ¼ªΣ╕▓Θò┐σ║ªΦ«í∩╝êUTF-16 τáüσàâ∩╝ë∩╝î
+// Φ╖ƒ Go τÜäσ¡ùΦèéµò░σ»╣Σ╕ìΣ╕è∩╝îµëÇΣ╗ÑΣ╕ìµîëΘò┐σ║ªσêç∩╝ÜΘò┐σ║ªσ╜ôΣ╕ÇΣ╕¬ JSON µò░σ¡ùΦ»╗µÄë∩╝îσÉÄΘ¥óτ┤ºΦ╖ƒτÜäσ░▒µÿ»Σ╕ÇΣ╕¬σ«îµò┤
+// JSON σÇ╝∩╝îjson.Decoder Φâ╜Φç¬σ╖▒µë╛σê░Φ╛╣τòîπÇé
 func wcReadFrames(r io.Reader, fn func(wcItem) bool) error {
 	dec := json.NewDecoder(r)
 	for {
@@ -301,20 +328,20 @@ func wcReadFrames(r io.Reader, fn func(wcItem) bool) error {
 	}
 }
 
-// wcEvent 是一项下行 payload 的含义。
+// wcEvent µÿ»Σ╕ÇΘí╣Σ╕ïΦíî payload τÜäσÉ½Σ╣ëπÇé
 type wcEvent struct {
-	Line string // 包成老格式的 wrb.fr 行（有内容才有）
-	Ack  bool   // 服务端对 ofs=0 的确认（消息 [[]]）
-	Done bool   // 生成完毕标记
-	End  bool   // 流结束（[[null,null,null,[]]] 或 ["close"]）
+	Line string // σîàµêÉΦÇüµá╝σ╝ÅτÜä wrb.fr Φíî∩╝êµ£ëσåàσ«╣µëìµ£ë∩╝ë
+	Ack  bool   // µ£ìσèíτ½»σ»╣ ofs=0 τÜäτí«Φ«ñ∩╝êµ╢êµü» [[]]∩╝ë
+	Done bool   // τöƒµêÉσ«îµ»òµáçΦ«░
+	End  bool   // µ╡üτ╗ôµ¥ƒ∩╝ê[[null,null,null,[]]] µêû ["close"]∩╝ë
 	Err  *wcStatusError
 }
 
-// wcClassify 解析一项下行 payload。
+// wcClassify Φºúµ₧ÉΣ╕ÇΘí╣Σ╕ïΦíî payloadπÇé
 //
-// payload 是控制帧（["noop"] / ["close"]）、错误（{"__sm__":…}），或者一个只装一条消息的
-// 数组 [msg]。内容消息形状：[null,[seq,null×5,[[flag,[rid],null,[null,null,null,X]]]]]，
-// X 就是老响应的 inner 数组；flag=1 表示生成完毕。结束消息是 [null,null,null,[]]。
+// payload µÿ»µÄºσê╢σ╕º∩╝ê["noop"] / ["close"]∩╝ëπÇüΘöÖΦ»»∩╝ê{"__sm__":ΓÇª}∩╝ë∩╝îµêûΦÇàΣ╕ÇΣ╕¬σÅ¬ΦúàΣ╕Çµ¥íµ╢êµü»τÜä
+// µò░τ╗ä [msg]πÇéσåàσ«╣µ╢êµü»σ╜óτè╢∩╝Ü[null,[seq,null├ù5,[[flag,[rid],null,[null,null,null,X]]]]]∩╝î
+// X σ░▒µÿ»ΦÇüσôìσ║öτÜä inner µò░τ╗ä∩╝¢flag=1 Φí¿τñ║τöƒµêÉσ«îµ»òπÇéτ╗ôµ¥ƒµ╢êµü»µÿ» [null,null,null,[]]πÇé
 func wcClassify(p json.RawMessage) wcEvent {
 	s := strings.TrimSpace(string(p))
 	switch s {
@@ -366,10 +393,10 @@ func wcClassify(p json.RawMessage) wcEvent {
 	return ev
 }
 
-// wcParseStatus 解析 {"__sm__":{"status":…}}。实测两种形状：
+// wcParseStatus Φºúµ₧É {"__sm__":{"status":ΓÇª}}πÇéσ«₧µ╡ïΣ╕ñτºìσ╜óτè╢∩╝Ü
 //
-//	[[[16,"Request is missing required authentication credential…"]]]
-//	[[{"error":{"code":400,"message":"Invalid JSON payload…"}}]]
+//	[[[16,"Request is missing required authentication credentialΓÇª"]]]
+//	[[{"error":{"code":400,"message":"Invalid JSON payloadΓÇª"}}]]
 func wcParseStatus(p json.RawMessage) *wcStatusError {
 	var sm struct {
 		SM struct {
@@ -401,23 +428,28 @@ func wcParseStatus(p json.RawMessage) *wcStatusError {
 	return &wcStatusError{Code: 2, Msg: truncate(string(p), 200)}
 }
 
-// --- 主流程 ---
+// --- Σ╕╗µ╡üτ¿ï ---
 
-// doWebChannelRequest 走新协议发一次请求，返回值跟 doGeminiRequest 对齐：
-// (HTTP 状态, 老格式的 raw, TTFB 毫秒, Set-Cookie, err)。下行错误按 wcStatusError.httpStatus
-// 映射成状态码，body 是错误文本，让上层的重试和 cookie 健康度逻辑原样生效。
-func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
-	sendAt := time.Now()
-	apiKey, err := webChannelAPIKey(proxyURL)
-	if err != nil {
-		return 0, nil, 0, nil, err
+// doWebChannelRequest Φ╡░µû░σìÅΦ««σÅæΣ╕Çµ¼íΦ»╖µ▒é∩╝îΦ┐öσ¢₧σÇ╝Φ╖ƒ doGeminiRequest σ»╣Θ╜É∩╝Ü
+// (HTTP τè╢µÇü, ΦÇüµá╝σ╝ÅτÜä raw, TTFB µ»½τºÆ, Set-Cookie, err)πÇéΣ╕ïΦíîΘöÖΦ»»µîë wcStatusError.httpStatus
+// µÿáσ░äµêÉτè╢µÇüτáü∩╝îbody µÿ»ΘöÖΦ»»µûçµ£¼∩╝îΦ«⌐Σ╕èσ▒éτÜäΘçìΦ»òσÆî cookie σüÑσ║╖σ║ªΘÇ╗Φ╛æσÄƒµá╖τöƒµòêπÇé
+func doWebChannelRequest(ctx context.Context, r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	callerCtx := ctx
+	sendAt := time.Now()
 	timeout := time.Duration(rtCfg().RequestTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	ctx = reqCtx
+	apiKey, err := webChannelAPIKey(ctx, proxyURL)
+	if err != nil {
+		return 0, nil, 0, nil, err
+	}
 
 	var setCookie []string
 	var setCookieMu sync.Mutex
@@ -427,7 +459,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 		setCookieMu.Unlock()
 	}
 
-	// 1) 握手
+	// 1) µÅíµëï
 	rid := int64(10000 + rand.Intn(80000))
 	hsURL := fmt.Sprintf("%s?VER=8&RID=%d&CVER=22&X-HTTP-Session-Id=gsessionid&$httpHeaders=%s&zx=%s&t=1",
 		wcEndpoint, rid, url.QueryEscape(wcHTTPHeaders(apiKey, r)), wcZX())
@@ -453,11 +485,11 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 	})
 	gsid := hs.sessionID
 	if sid == "" || gsid == "" {
-		return 502, []byte("processSession 握手没拿到会话: " + truncate(string(hsBody), 200)), 0, setCookie, nil
+		return 502, []byte("processSession µÅíµëïµ▓íµï┐σê░Σ╝ÜΦ»¥: " + truncate(string(hsBody), 200)), 0, setCookie, nil
 	}
 	sess := fmt.Sprintf("gsessionid=%s&SID=%s", url.QueryEscape(gsid), url.QueryEscape(sid))
 
-	// 2) 下行：单独 goroutine 读帧，服务端关连接就带 AID 重连，直到流结束或超时。
+	// 2) Σ╕ïΦíî∩╝Üσìòτï¼ goroutine Φ»╗σ╕º∩╝îµ£ìσèíτ½»σà│Φ┐₧µÄÑσ░▒σ╕ª AID ΘçìΦ┐₧∩╝îτ¢┤σê░µ╡üτ╗ôµ¥ƒµêûΦ╢àµù╢πÇé
 	var lastID atomic.Int64
 	events := make(chan wcEvent, 64)
 	getErr := make(chan error, 1)
@@ -477,7 +509,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 			if g.status != 200 {
 				b, _ := io.ReadAll(io.LimitReader(g.body, 4096))
 				g.body.Close()
-				getErr <- fmt.Errorf("processSession 下行 HTTP %d: %s", g.status, truncate(string(b), 200))
+				getErr <- fmt.Errorf("processSession Σ╕ïΦíî HTTP %d: %s", g.status, truncate(string(b), 200))
 				return
 			}
 			readyOnce.Do(func() { close(getReady) })
@@ -512,7 +544,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 		}
 	}()
 
-	// 3) 上行
+	// 3) Σ╕èΦíî
 	post := func(ofs int, data interface{}) error {
 		j, err := json.Marshal(data)
 		if err != nil {
@@ -529,7 +561,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 		b, _ := io.ReadAll(io.LimitReader(resp.body, 4096))
 		resp.body.Close()
 		if resp.status != 200 {
-			return fmt.Errorf("processSession 上行 ofs=%d HTTP %d: %s", ofs, resp.status, truncate(string(b), 200))
+			return fmt.Errorf("processSession Σ╕èΦíî ofs=%d HTTP %d: %s", ofs, resp.status, truncate(string(b), 200))
 		}
 		return nil
 	}
@@ -538,28 +570,35 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 		[]interface{}{nil, nil, nil, nil, []interface{}{r.Inner, nil, nil, 1}}}}
 	ofs1 := []interface{}{nil, []interface{}{1, nil, nil, nil, nil, nil, nil, nil, []interface{}{r.Prompt}}}
 	ofs2 := []interface{}{nil, nil, nil, []interface{}{1}}
-	// 先等下行建立：ofs=0 的确认要从下行收，下行没建立就等不到。
+	// σàêτ¡ëΣ╕ïΦíîσ╗║τ½ï∩╝Üofs=0 τÜäτí«Φ«ñΦªüΣ╗ÄΣ╕ïΦíîµö╢∩╝îΣ╕ïΦíîµ▓íσ╗║τ½ïσ░▒τ¡ëΣ╕ìσê░πÇé
 	select {
 	case <-getReady:
 	case e := <-getErr:
 		return 0, nil, 0, setCookie, e
 	case <-ctx.Done():
-		return 0, nil, 0, setCookie, fmt.Errorf("processSession 下行没建立（%s）: %w", timeout, errUpstreamTimeout)
+		if callerCtx.Err() != nil {
+			return 0, nil, 0, setCookie, callerCtx.Err()
+		}
+		return 0, nil, 0, setCookie, fmt.Errorf("processSession timeout after %s: %w", timeout, errUpstreamTimeout)
 	}
 	if err := post(0, ofs0); err != nil {
 		return 0, nil, 0, setCookie, err
 	}
 
-	// 4) 收下行，直到结束帧。正文（ofs=1）要等下行回了对 ofs=0 的确认（[[]]）再发：
-	// 抢在确认之前发，服务端只回会话 id 和 rid、不生成（实测时有时无，是时序竞争）。
-	// 确认一直不来就按超时补发，免得卡死。
+	// 4) µö╢Σ╕ïΦíî∩╝îτ¢┤σê░τ╗ôµ¥ƒσ╕ºπÇéµ¡úµûç∩╝êofs=1∩╝ëΦªüτ¡ëΣ╕ïΦíîσ¢₧Σ║åσ»╣ ofs=0 τÜäτí«Φ«ñ∩╝ê[[]]∩╝ëσåìσÅæ∩╝Ü
+	// µèóσ£¿τí«Φ«ñΣ╣ïσëìσÅæ∩╝îµ£ìσèíτ½»σÅ¬σ¢₧Σ╝ÜΦ»¥ id σÆî ridπÇüΣ╕ìτöƒµêÉ∩╝êσ«₧µ╡ïµù╢µ£ëµù╢µùá∩╝îµÿ»µù╢σ║Åτ½₧Σ║ë∩╝ëπÇé
+	// τí«Φ«ñΣ╕Çτ¢┤Σ╕ìµ¥Ñσ░▒µîëΦ╢àµù╢ΦíÑσÅæ∩╝îσàìσ╛ùσìíµ¡╗πÇé
 	var raw strings.Builder
 	var ttfb int64 = -1
 	closing := false
 	promptSent := false
 	sendPrompt := func() error {
 		promptSent = true
-		time.Sleep(wcPromptGap)
+		select {
+		case <-time.After(wcPromptGap):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		return post(1, ofs1)
 	}
 	ackTimer := time.NewTimer(wcAckWait)
@@ -581,8 +620,11 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 				default:
 				}
 				if ctx.Err() != nil {
+					if callerCtx.Err() != nil {
+						return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, callerCtx.Err()
+					}
 					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie,
-						fmt.Errorf("processSession 超时（%s）: %w", timeout, errUpstreamTimeout)
+						fmt.Errorf("processSession timeout after %s: %w", timeout, errUpstreamTimeout)
 				}
 				return 200, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, nil
 			}
@@ -607,7 +649,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 				}
 			}
 			if ev.Done && !closing {
-				// 收尾信号必须等生成完毕再发，早发会把正文掐掉（见文件头）。
+				// µö╢σ░╛Σ┐íσÅ╖σ┐àΘí╗τ¡ëτöƒµêÉσ«îµ»òσåìσÅæ∩╝îµù⌐σÅæΣ╝Üµèèµ¡úµûçµÄÉµÄë∩╝êΦºüµûçΣ╗╢σñ┤∩╝ëπÇé
 				closing = true
 				go func() { _ = post(2, ofs2) }()
 			}
@@ -615,8 +657,11 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 				return 200, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, nil
 			}
 		case <-ctx.Done():
+			if callerCtx.Err() != nil {
+				return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, callerCtx.Err()
+			}
 			return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie,
-				fmt.Errorf("processSession 超时（%s）: %w", timeout, errUpstreamTimeout)
+				fmt.Errorf("processSession timeout after %s: %w", timeout, errUpstreamTimeout)
 		}
 	}
 }
@@ -628,7 +673,7 @@ func ttfbOr(ttfb int64, start time.Time) int64 {
 	return time.Since(start).Milliseconds()
 }
 
-// wcInnerWithoutPrompt 复制一份 inner，把正文槽清空：浏览器在 ofs=0 发空正文，正文走 ofs=1。
+// wcInnerWithoutPrompt σñìσê╢Σ╕ÇΣ╗╜ inner∩╝îµèèµ¡úµûçµº╜µ╕àτ⌐║∩╝Üµ╡ÅΦºêσÖ¿σ£¿ ofs=0 σÅæτ⌐║µ¡úµûç∩╝îµ¡úµûçΦ╡░ ofs=1πÇé
 func wcInnerWithoutPrompt(inner []interface{}) []interface{} {
 	out := append([]interface{}(nil), inner...)
 	if first, ok := out[0].([]interface{}); ok && len(first) > 0 {

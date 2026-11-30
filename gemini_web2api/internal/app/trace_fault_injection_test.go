@@ -40,7 +40,7 @@ func TestTraceFaultInjection_UpstreamTimeoutViaHTTP(t *testing.T) {
 
 func TestTraceFaultInjection_ClientDisconnectWriter(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()

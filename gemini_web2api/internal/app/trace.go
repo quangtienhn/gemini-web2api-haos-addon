@@ -85,6 +85,7 @@ type RequestTrace struct {
 	StreamFinishReason string
 	ErrorCategory      string
 	Status             int
+	RequestCancelStage string
 
 	requestDoneAt time.Time
 }
@@ -382,25 +383,17 @@ func (t *RequestTrace) FinishAttempt(status int, errCategory string, retryReason
 	at.DurationMs = end.Sub(t.currentAttemptStart).Milliseconds()
 	t.AttemptTimings = append(t.AttemptTimings, at)
 	if retryReason != "" {
+		t.RetryCount++
+		if retryDelay > 0 {
+			t.RetryDelayMs += retryDelay.Milliseconds()
+		}
 		t.RetryReasons = append(t.RetryReasons, retryReason)
 	}
 	t.currentAttemptStart = time.Time{}
 	t.currentAttemptFirstByte = time.Time{}
 }
-func (t *RequestTrace) AddRetry(reason string, delay time.Duration) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.RetryCount++
-	if reason != "" {
-		t.RetryReasons = append(t.RetryReasons, reason)
-	}
-	if delay > 0 {
-		t.RetryDelayMs += delay.Milliseconds()
-	}
-}
+
+// AddRetry was removed in P1.2; use FinishAttempt(..., retryReason, retryDelay) for retry accounting.
 func (t *RequestTrace) AddEmptyFrame() {
 	if t == nil {
 		return
@@ -451,6 +444,17 @@ func (t *RequestTrace) SetFinish(status int, reason, errCat string) {
 	t.mu.Unlock()
 }
 
+func (t *RequestTrace) SetRequestCancelStage(stage string) {
+	if t == nil || stage == "" {
+		return
+	}
+	t.mu.Lock()
+	if t.RequestCancelStage == "" {
+		t.RequestCancelStage = stage
+	}
+	t.mu.Unlock()
+}
+
 func msSince(a, b time.Time) int64 {
 	if a.IsZero() || b.IsZero() {
 		return -1
@@ -487,6 +491,7 @@ func (t *RequestTrace) SnapshotMap() map[string]interface{} {
 		"status":                       t.Status,
 		"error_category":               t.ErrorCategory,
 		"finish_reason":                t.StreamFinishReason,
+		"request_cancel_stage":         t.RequestCancelStage,
 		"client_disconnected":          t.ClientDisconnected,
 		"request_body_bytes":           t.RequestBodyBytes,
 		"message_count":                t.MessageCount,
@@ -527,6 +532,7 @@ func (t *RequestTrace) SnapshotMap() map[string]interface{} {
 		"thinking_supported":       t.ThinkingSupported,
 		"tool_gate_activated":      t.ToolGateActivated,
 		"tool_gate_hold_ms":        t.ToolGateHoldMs,
+		"tool_gate_lifetime_ms":    t.ToolGateHoldMs, // additive alias: current hold_ms is gate lifetime (activation->finish), not buffered delay
 		"tool_gate_buffered_bytes": t.ToolGateBufferedBytes,
 		"tool_gate_fence_detected": t.ToolGateFenceDetected,
 		"tool_gate_flushed":        t.ToolGateFlushed,
@@ -552,13 +558,13 @@ func (t *RequestTrace) LogSummary() {
 	m := t.SnapshotMap()
 	// Stable key ordering for readability.
 	keys := []string{
-		"request_id", "endpoint", "status", "error_category", "finish_reason", "stream", "client_disconnected",
+		"request_id", "endpoint", "status", "error_category", "finish_reason", "request_cancel_stage", "stream", "client_disconnected",
 		"requested_model", "resolved_model", "upstream_model", "model_mode",
 		"request_body_bytes", "message_count", "history_message_count", "tool_count", "tool_schema_bytes", "prompt_bytes", "estimated_tokens",
 		"prompt_build_ms", "upstream_ttfb_ms", "first_parsed_frame_ms", "first_semantic_delta_ms", "first_tool_delta_ms",
 		"first_client_sse_ms", "first_client_content_ms", "upstream_duration_ms", "total_ms",
 		"upstream_attempts", "retry_count", "retry_delay_ms", "empty_frame_count", "queueing_signals", "thinking_signals",
-		"tool_gate_activated", "tool_gate_hold_ms", "tool_gate_buffered_bytes", "tool_gate_fence_detected", "tool_gate_flushed", "tool_gate_fallback",
+		"tool_gate_activated", "tool_gate_hold_ms", "tool_gate_lifetime_ms", "tool_gate_buffered_bytes", "tool_gate_fence_detected", "tool_gate_flushed", "tool_gate_fallback",
 		"retry_reasons",
 	}
 	var b strings.Builder

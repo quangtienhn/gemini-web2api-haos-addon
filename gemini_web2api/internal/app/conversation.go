@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -230,15 +231,15 @@ func (e *convAccountUnusableError) Unwrap() error { return e.Err }
 // 先强制轮转一次再重取，救回来就把新 cookie 换进会话；救不回来且是 cookie 的错
 // （xsrfErrBlamesCookie）就记一次失败。之前这里失败直接返回，不计数也不换号，
 // 开着 multi_turn 时死号的 fail_count 永远是 0、一直显示健康，新会话每次轮到它都失败。
-func convXSRF(conv *convState, proxyURL string) (string, error) {
-	tok, err := getXSRF(conv.cookie, conv.authuser, proxyURL)
+func convXSRF(ctx context.Context, conv *convState, proxyURL string) (string, error) {
+	tok, err := getXSRF(ctx, conv.cookie, conv.authuser, proxyURL)
 	if err == nil {
 		return tok, nil
 	}
 	if acct := accountByID(conv.accountID); acct != nil {
 		if _, _, rerr := rotateAccount(*acct); rerr == nil {
 			if fresh := accountByID(conv.accountID); fresh != nil {
-				if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
+				if tok2, err2 := getXSRF(ctx, fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 					logf("[cookie] 账号 #%d 轮转后恢复可用", fresh.ID)
 					conv.cookie = fresh.Cookie
 					conv.sapisid = extractSAPISID(fresh.Cookie)
@@ -257,7 +258,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 // streamGenerateConv 发一路会话的一轮。turn==0 是首轮（建会话），>0 是续接（只发新消息）。
 // 整条会话绑定 conv.cookie / conv.proxyID，中途不换号不换出口。成功后回填 conv 的
 // cid/rid/rcid/tok26 和 turn+1，供下一轮续接。
-func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv *convState,
 	onDelta, onReasoning func(string), trace *RequestTrace) (*StreamResult, error) {
 	p, slotOK, slotErr := acquireSlot(conv.proxyID)
 	if !slotOK {
@@ -285,7 +286,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	// 登录态每轮要带 at（XSRF）；匿名不要。
 	xsrf := ""
 	if conv.isLogin && conv.cookie != "" {
-		tok, err := convXSRF(conv, proxyURL)
+		tok, err := convXSRF(ctx, conv, proxyURL)
 		if err != nil {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
 		}
@@ -385,13 +386,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	t0 := time.Now()
 	var lastErr error
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
-		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
 			}
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
+		if ctx.Err() != nil {
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID, TotalMs: time.Since(t0).Milliseconds(), Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, ctx.Err()
+		}
 		var mde *ModelDowngradedError
 		if errors.As(err, &mde) {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
@@ -421,7 +425,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				if errors.Is(err, errUpstreamFailureReply) {
 					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
 				}
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if ctx.Err() != nil {
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID, TotalMs: time.Since(t0).Milliseconds(), Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, ctx.Err()
+				}
+				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID, TotalMs: time.Since(t0).Milliseconds(), Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, ctx.Err()
+				}
 			}
 			continue
 		}
@@ -433,7 +446,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if ctx.Err() != nil {
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID, TotalMs: time.Since(t0).Milliseconds(), Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, ctx.Err()
+				}
+				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID, TotalMs: time.Since(t0).Milliseconds(), Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, ctx.Err()
+				}
 			}
 			continue
 		}
@@ -465,7 +487,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			TTFBMs:           ttfb,
 			TotalMs:          time.Since(t0).Milliseconds(),
 		}
-		fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		fetchUnrequestedMedia(ctx, mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
 		return result, nil
 	}
 	return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, lastErr
@@ -476,7 +498,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 //   - 没命中 → 新建会话，首轮发全量拼接的历史（含 tools 指令，把当前上下文交给服务端）。
 //
 // 支持 tools（续接里也解析 ```tool_call``` 围栏）；图片走原单轮路径（callGemini）。
-func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
+func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc ModelConfig,
 	tools []map[string]interface{}, toolChoice interface{},
 	onDelta, onReasoning func(string), trace *RequestTrace, options ...conversationOptions) (string, []ToolCall, *StreamResult, error) {
 	messages = normalizeConversationMessages(messages)
@@ -537,7 +559,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				}
 			}
 		}
-		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning, trace)
+		res, err = runConversationTurn(ctx, prompt, mc, conv, onDelta, onReasoning, trace)
 		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
@@ -556,7 +578,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	text := extractResponseText(res.Raw)
 	var toolCalls []ToolCall
 	if len(tools) > 0 {
-		text, toolCalls = parseToolCalls(text)
+		var parseErr error
+		text, toolCalls, parseErr = parseToolCalls(text)
+		if parseErr != nil {
+			return "", nil, res, fmt.Errorf("upstream returned unparseable tool_call block: %w", parseErr)
+		}
 	}
 	// 文本模型被上游切去生图 / 音乐（#105）：产物附在正文后面，续接历史也按这份正文记。
 	if len(res.Artifacts) > 0 {
@@ -575,4 +601,6 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 }
 
 // runConversationTurn is the upstream seam used by continuation regression tests.
-var runConversationTurn = streamGenerateConv
+var runConversationTurn = func(ctx context.Context, prompt string, mc ModelConfig, conv *convState, onDelta, onReasoning func(string), trace *RequestTrace) (*StreamResult, error) {
+	return streamGenerateConv(ctx, prompt, mc, conv, onDelta, onReasoning, trace)
+}

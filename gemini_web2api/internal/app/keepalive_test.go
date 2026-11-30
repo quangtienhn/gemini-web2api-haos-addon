@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -69,7 +70,7 @@ func TestStreamGenerateContentKeepalive(t *testing.T) {
 	saved := runGeminiCall
 	t.Cleanup(func() { runGeminiCall = saved })
 	var fail error
-	runGeminiCall = func(g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+	runGeminiCall = func(ctx context.Context, g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 		time.Sleep(2200 * time.Millisecond)
 		if fail != nil {
 			return "", nil, &StreamResult{}, fail

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -31,10 +32,10 @@ func TestXSRFCachePerAuthUser(t *testing.T) {
 	xsrfCache[xsrfKey(c, 1)] = xsrfEntry{token: "t1", fetched: time.Now()}
 	xsrfMu.Unlock()
 
-	if tok, _ := getXSRF(c, 0, ""); tok != "t0" {
+	if tok, _ := getXSRF(context.Background(), c, 0, ""); tok != "t0" {
 		t.Errorf("号 0 拿到 %q", tok)
 	}
-	if tok, _ := getXSRF(c, 1, ""); tok != "t1" {
+	if tok, _ := getXSRF(context.Background(), c, 1, ""); tok != "t1" {
 		t.Errorf("号 1 拿到 %q", tok)
 	}
 

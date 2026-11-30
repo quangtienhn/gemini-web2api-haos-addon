@@ -27,13 +27,13 @@ func setupTraceHandlerTest(t *testing.T) {
 	})
 }
 
-func captureTraceCallGemini(t *testing.T, fn func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error)) <-chan *RequestTrace {
+func captureTraceCallGemini(t *testing.T, fn func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error)) <-chan *RequestTrace {
 	t.Helper()
 	old := callGemini
 	ch := make(chan *RequestTrace, 8)
-	callGemini = func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	callGemini = func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		ch <- trace
-		return fn(prompt, latest, mc, tools, images, onDelta, onReasoning, trace)
+		return fn(ctx, prompt, latest, mc, tools, images, onDelta, onReasoning, trace)
 	}
 	t.Cleanup(func() { callGemini = old })
 	return ch
@@ -75,7 +75,7 @@ func waitTrace(t *testing.T, ch <-chan *RequestTrace) *RequestTrace {
 
 func TestTraceHandler_ChatNonStreamingSuccess(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()
@@ -107,7 +107,7 @@ func TestTraceHandler_ChatNonStreamingSuccess(t *testing.T) {
 
 func TestTraceHandler_ChatStreamingSuccess(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()
@@ -139,7 +139,7 @@ func TestTraceHandler_ChatStreamingSuccess(t *testing.T) {
 
 func TestTraceHandler_ResponsesNonStreaming(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()
@@ -165,7 +165,7 @@ func TestTraceHandler_ResponsesNonStreaming(t *testing.T) {
 
 func TestTraceHandler_ResponsesStreaming(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()
@@ -194,7 +194,7 @@ func TestTraceHandler_ResponsesStreaming(t *testing.T) {
 
 func TestTraceHandler_UpstreamError(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkUpstreamFinished()
@@ -218,7 +218,7 @@ func TestTraceHandler_UpstreamError(t *testing.T) {
 
 func TestTraceHandler_ToolCallStreaming(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkFirstParsedFrame()
@@ -244,7 +244,7 @@ func TestTraceHandler_ToolCallStreaming(t *testing.T) {
 
 func TestTraceHandler_ClientDisconnect(t *testing.T) {
 	setupTraceHandlerTest(t)
-	ch := captureTraceCallGemini(t, func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	ch := captureTraceCallGemini(t, func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		trace.MarkUpstreamRequestStart()
 		trace.MarkFirstUpstreamByte()
 		trace.MarkUpstreamFinished()
@@ -269,7 +269,7 @@ func TestTraceHandler_ConcurrentRequests(t *testing.T) {
 	old := callGemini
 	var mu sync.Mutex
 	ids := map[string]bool{}
-	callGemini = func(prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
+	callGemini = func(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{}, images []pendingUpload, onDelta, onReasoning func(string), trace *RequestTrace) (string, []ToolCall, *StreamResult, error) {
 		mu.Lock()
 		ids[trace.RequestID] = true
 		mu.Unlock()

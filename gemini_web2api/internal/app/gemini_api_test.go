@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
@@ -98,7 +99,7 @@ func stubGeminiCall(t *testing.T, text string, calls []ToolCall, res *StreamResu
 	t.Helper()
 	var seen geminiCall
 	saved := runGeminiCall
-	runGeminiCall = func(g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+	runGeminiCall = func(ctx context.Context, g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 		seen = *g
 		return text, calls, res, err
 	}
@@ -210,7 +211,7 @@ func TestGeminiModelsAndCountTokens(t *testing.T) {
 func stubGeminiStream(t *testing.T, reasoning string, deltas []string, err error) {
 	t.Helper()
 	saved := runGeminiCall
-	runGeminiCall = func(g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+	runGeminiCall = func(ctx context.Context, g *geminiCall, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 		res := &StreamResult{Reasoning: reasoning}
 		if onReasoning != nil && reasoning != "" {
 			onReasoning(reasoning)
@@ -227,7 +228,11 @@ func stubGeminiStream(t *testing.T, reasoning string, deltas []string, err error
 		}
 		text, calls := full, []ToolCall(nil)
 		if len(g.tools) > 0 {
-			text, calls = parseToolCalls(full)
+			var parseErr error
+			text, calls, parseErr = parseToolCalls(full)
+			if parseErr != nil {
+				return "", nil, res, parseErr
+			}
 		}
 		return text, calls, res, nil
 	}

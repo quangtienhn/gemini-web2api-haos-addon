@@ -429,7 +429,7 @@ func (e *pinnedAccountError) Unwrap() error { return e.Err }
 // 自己做。一旦已经吐过内容就不再重试——重试会让客户端收到重复文本。
 func streamGenerate(prompt, latest string, mc ModelConfig,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
-	return streamGenerateWithFiles(prompt, latest, mc, nil, onDelta, onReasoning, nil)
+	return streamGenerateWithFiles(context.Background(), prompt, latest, mc, nil, onDelta, onReasoning, nil)
 }
 
 // fileRef 是一个已上传附件的引用。
@@ -444,7 +444,7 @@ type fileRef struct {
 //
 // 附件填 inner[0][3]，形状 [[[ref, 1], "文件名"], …]。附件只在登录态可用：
 // 匿名能把文件传上去，但对话里一引用就被服务端回 1100。
-func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+func streamGenerateWithFiles(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), trace *RequestTrace) (*StreamResult, error) {
 	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。上限跟 XSRF 换号
 	// 一样是 maxCookieTries——连着几个号都降级，说明池子整体见底，不是撞上个别号。
@@ -452,7 +452,7 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	var res *StreamResult
 	var err error
 	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnce(prompt, latest, mc, pending, onDelta, onReasoning, exclude, trace)
+		next, nextErr := streamGenerateOnce(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, trace)
 		var exhausted *ModelDowngradedError
 		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
 			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
@@ -470,7 +470,7 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	return res, err
 }
 
-func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+func streamGenerateOnce(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool, trace *RequestTrace) (*StreamResult, error) {
 	var files []fileRef
 
@@ -560,7 +560,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		tried[acct.ID] = true
 		// 归属先记上：这一轮失败了也留痕，面板上看得出是哪个号在坏
 		cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
-		tok, err := getXSRF(acct.Cookie, acct.AuthUser, proxyURL)
+		tok, err := getXSRF(ctx, acct.Cookie, acct.AuthUser, proxyURL)
 		if err == nil {
 			cookieStr, sapisid, xsrfToken = acct.Cookie, extractSAPISID(acct.Cookie), tok
 			authUser = acct.AuthUser
@@ -585,7 +585,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			rotatedOnce[acct.ID] = true
 			if _, _, rerr := rotateAccount(*acct); rerr == nil {
 				if fresh := accountByID(acct.ID); fresh != nil {
-					if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
+					if tok2, err2 := getXSRF(ctx, fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 						logf("[cookie] 账号 #%d 轮转后恢复可用", acct.ID)
 						acct = fresh
 						cookieStr, sapisid, xsrfToken = fresh.Cookie, extractSAPISID(fresh.Cookie), tok2
@@ -658,7 +658,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		nImg, nVid := 0, 0
 		for _, u := range pending {
-			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name)
+			ref, uerr := uploadBytes(ctx, cookieStr, authUser, proxyURL, u.Data, u.Name)
 			if uerr != nil {
 				return attrib(fmt.Errorf("上传附件 %s 失败: %w", u.Name, uerr))
 			}
@@ -675,7 +675,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
 	// 而且必须走跟正式请求同一个出口。
 	budget := rtCfg().MaxPromptBytes
-	if p, f, used, ferr := prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL); ferr != nil {
+	if p, f, used, ferr := prepareContextFile(ctx, prompt, latest, budget, cookieStr, authUser, proxyURL); ferr != nil {
 		return attrib(ferr)
 	} else if used {
 		prompt = p
@@ -878,9 +878,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		if useWC {
 			wcReq.Cookie = cookieStr
-			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(wcReq, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(ctx, wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if ttfb >= 0 {
 			trace.MarkFirstUpstreamByte()
@@ -892,6 +892,14 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
+		if ctx.Err() != nil {
+			trace.FinishAttempt(statusCode, "context_canceled", "", 0)
+			res, _ := attrib(nil)
+			res.TTFBMs = ttfb
+			res.TotalMs = time.Since(t0).Milliseconds()
+			res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+			return res, ctx.Err()
+		}
 		var mde *ModelDowngradedError
 		if errors.As(err, &mde) {
 			res, _ := attrib(nil)
@@ -903,6 +911,14 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				trace.FinishAttempt(0, "context_canceled", "", 0)
+				res, _ := attrib(nil)
+				res.TTFBMs = ttfb
+				res.TotalMs = time.Since(t0).Milliseconds()
+				res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+				return res, ctx.Err()
+			}
 			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
 			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
 			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
@@ -913,15 +929,25 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				trace.FinishAttempt(0, "upstream_error_partial", "", 0)
 				break
 			}
+			if ctx.Err() != nil {
+				trace.FinishAttempt(0, "canceled", "", 0)
+				return &StreamResult{}, ctx.Err()
+			}
 			if !retryAfterTimeout(err) {
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
+				trace.FinishAttempt(0, "upstream_error", "", 0)
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
 				trace.FinishAttempt(0, "upstream_error", fmt.Sprintf("attempt_%d:%v", attempt+1, err), d)
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
-				time.Sleep(d)
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{}, ctx.Err()
+				}
 				continue
 			}
 			trace.FinishAttempt(0, "upstream_error", "", 0)
@@ -933,14 +959,23 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if statusCode == 400 && isXSRFError(string(raw)) && cookieStr != "" && !xsrfRetried {
 				xsrfRetried = true
 				invalidateXSRF(cookieStr)
-				if tok, e := getXSRF(cookieStr, authUser, proxyURL); e == nil {
+				if tok, e := getXSRF(ctx, cookieStr, authUser, proxyURL); e == nil {
 					body = buildBody(tok)
 					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
 					setAuthUserHeaders(geminiHeaders, authUser)
 					geminiHeaders["x-goog-ext-525001261-jspb"] = modelHeader
 					geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
+					trace.FinishAttempt(statusCode, "xsrf_recovery", "", 0)
 					attempt--
 					continue
+				}
+				if ctx.Err() != nil {
+					trace.FinishAttempt(statusCode, "context_canceled", "", 0)
+					res, _ := attrib(nil)
+					res.TTFBMs = ttfb
+					res.TotalMs = time.Since(t0).Milliseconds()
+					res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+					return res, ctx.Err()
 				}
 			}
 			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
@@ -949,13 +984,24 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				trace.FinishAttempt(statusCode, "upstream_status_partial", "", 0)
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
-				trace.AddRetry(fmt.Sprintf("attempt_%d_status_%d", attempt+1, statusCode), d)
-				time.Sleep(d)
+				trace.FinishAttempt(statusCode, "upstream_status", fmt.Sprintf("attempt_%d_status_%d", attempt+1, statusCode), d)
+				if ctx.Err() != nil {
+					return &StreamResult{}, ctx.Err()
+				}
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{}, ctx.Err()
+				}
+				continue
 			}
+			trace.FinishAttempt(statusCode, "upstream_status", "", 0)
 			continue
 		}
 		// HTTP 200 但一个内容帧都没有 —— 上游的瞬时拒绝（响应里那个 1155）。
@@ -974,30 +1020,51 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			trace.AddEmptyFrame()
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
 			if pickedOK {
-				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
-				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				trace.FinishAttempt(statusCode, "empty_frame_partial", "", 0)
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
+				logf("retry %d/%d: empty content frame (raw %d bytes)", attempt+1, rtCfg().RetryAttempts, len(raw))
+				trace.FinishAttempt(statusCode, "empty_frame", fmt.Sprintf("attempt_%d_empty_frame", attempt+1), d)
+				if ctx.Err() != nil {
+					return &StreamResult{}, ctx.Err()
+				}
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{}, ctx.Err()
+				}
+				continue
 			}
+			trace.FinishAttempt(statusCode, "empty_frame", "", 0)
 			continue
 		}
-		// 非流式没有 lineCB，在这里补判出错话术。重试跟空响应同理：重发通常就好。
+		// Empty frame: lineCB may not have fired; keep accounting.
 		if hasFailureReply(string(raw)) {
 			lastErr = errUpstreamFailureReply
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				trace.FinishAttempt(statusCode, "failure_reply_partial", "", 0)
 				break
+			}
+			if ctx.Err() != nil {
+				trace.FinishAttempt(statusCode, "canceled", "", 0)
+				return &StreamResult{}, ctx.Err()
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				d := time.Duration(rtCfg().RetryDelaySec) * time.Second
 				trace.FinishAttempt(statusCode, "failure_reply", fmt.Sprintf("attempt_%d_failure_reply", attempt+1), d)
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(d)
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					trace.SetRequestCancelStage("retry_wait")
+					return &StreamResult{}, ctx.Err()
+				}
 				continue
 			}
 			trace.FinishAttempt(statusCode, "failure_reply", "", 0)
@@ -1041,7 +1108,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			result.ConvCID, result.ConvRID = cid, rid
 			arts, rcid, aerr := fetchMediaArtifacts(
-				mc.Tool, string(raw), cid, rid,
+				ctx, mc.Tool, string(raw), cid, rid,
 				cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
 			result.ConvRCID = rcid
 			if aerr != nil {
@@ -1052,7 +1119,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				logf("[media] 取回 %d 份产物", len(arts))
 			}
 		}
-		fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		fetchUnrequestedMedia(ctx, mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 		// #19 自动删会话：出完结果把 gemini.google.com 上留下的这条会话删掉，避免
 		// 用户账号里堆一堆。只登录态能删（要 XSRF），异步 best-effort，不影响响应。
 		//
@@ -1150,13 +1217,13 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
 // __Secure-3PSIDCC，浏览器收下再带回去。一直发旧值的客户端会被判定为过期会话，
 // 实测号活一两小时就失效 —— 所以这些必须收下来并写回账号。
 // doGeminiRequest is the upstream HTTP seam; tests may replace it.
-var doGeminiRequest = func(endpoint, body string, headers map[string]string, proxyURL string,
+var doGeminiRequest = func(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
 	onLine func(string) error) (int, []byte, int64, []string, error) {
 	sendAt := time.Now()
 	idle := time.Duration(rtCfg().StreamIdleTimeoutSec) * time.Second
 	if proxyURL != "" {
 		// 走 stdlib 的 http.ProxyURL，已知能过 socks5/socks5h。
-		req, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 		if err != nil {
 			return 0, nil, 0, nil, err
 		}
@@ -1170,7 +1237,7 @@ var doGeminiRequest = func(endpoint, body string, headers map[string]string, pro
 			return 0, nil, 0, nil, err
 		}
 		defer resp.Body.Close()
-		raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+		raw, ttfb, err := readBodyWithIdle(ctx, resp.Body, onLine, sendAt, idle)
 		if err != nil {
 			return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 		}
@@ -1178,7 +1245,7 @@ var doGeminiRequest = func(endpoint, body string, headers map[string]string, pro
 	}
 
 	// 直连 → tls-client，保留 chrome146 TLS/HTTP2 真指纹
-	req, err := fhttp.NewRequest("POST", endpoint, strings.NewReader(body))
+	req, err := fhttp.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return 0, nil, 0, nil, err
 	}
@@ -1192,7 +1259,7 @@ var doGeminiRequest = func(endpoint, body string, headers map[string]string, pro
 		return 0, nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+	raw, ttfb, err := readBodyWithIdle(ctx, resp.Body, onLine, sendAt, idle)
 	if err != nil {
 		return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 	}
@@ -1255,7 +1322,7 @@ func readBodyActivity(r io.Reader, onLine func(string) error, start time.Time, o
 //
 // 只给老协议（StreamGenerate）用：新协议 processSession 的下行长轮询本来就约 60 秒空闲
 // 一次、靠 AID 重连，空闲是正常的，装了会误杀。
-func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.Time, idle time.Duration) ([]byte, int64, error) {
+func readBodyWithIdle(ctx context.Context, body io.ReadCloser, onLine func(string) error, start time.Time, idle time.Duration) ([]byte, int64, error) {
 	if idle <= 0 {
 		return readBody(body, onLine, start)
 	}
@@ -1278,6 +1345,9 @@ func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.
 		for {
 			select {
 			case <-stop:
+				return
+			case <-ctx.Done():
+				body.Close()
 				return
 			case now := <-t.C:
 				mu.Lock()
@@ -1304,9 +1374,10 @@ func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.
 	f := fired
 	mu.Unlock()
 	if f {
-		// 看门狗 Close 导致的读错误（"use of closed connection"之类）对上层没意义，
-		// 统一报成空闲超时。
 		return raw, ttfb, errIdleTimeout
+	}
+	if ctx.Err() != nil {
+		return raw, ttfb, ctx.Err()
 	}
 	return raw, ttfb, err
 }
@@ -1616,7 +1687,7 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 	// probe 是旁路探测，不回写 cookie 健康度：它的失败原因跟 cookie 无关。
 	// 但 at 必须带——否则挂了 cookie 之后连通性探测会一直报 400，假报故障。
 	cookieStr, sapisid := loadCookie()
-	if tok, e := getXSRF(cookieStr, 0, proxyURL); e == nil && tok != "" {
+	if tok, e := getXSRF(context.Background(), cookieStr, 0, proxyURL); e == nil && tok != "" {
 		form.Set("at", tok)
 		body = form.Encode()
 	}

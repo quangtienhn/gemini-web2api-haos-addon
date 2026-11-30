@@ -417,31 +417,37 @@ func toolFenceEnd(s string, final bool) (body, next int, ok bool) {
 
 // parseToolCalls extracts ```tool_call``` blocks. Returns clean text + tool_calls.
 //
-// 围栏内不强求前后换行——模型有时吐 ```tool_call\n{...}\n```、有时一行内；内容交给
-// JSON 解析。闭合位置见 toolFenceEnd。解析不出的围栏也从正文里去掉，未闭合的原样留下。
-func parseToolCalls(text string) (string, []ToolCall) {
+// Fail-safe: any detected tool_call fence that cannot be parsed into a valid tool
+// call returns an error. Callers must not convert such responses into normal HTTP 200
+// text, and must not retry side-effect tool calls because of parse failure.
+// Fences not at a line boundary are treated as ordinary text (not tool-call protocol).
+func parseToolCalls(text string) (string, []ToolCall, error) {
 	var toolCalls []ToolCall
 	var clean strings.Builder
 	rest := text
 	for {
-		i := strings.Index(rest, toolFenceOpen)
+		i := findToolFenceOpen(rest)
 		if i < 0 {
 			break
 		}
 		after := rest[i+len(toolFenceOpen):]
 		body, next, ok := toolFenceEnd(after, true)
 		if !ok {
-			break
+			return "", nil, fmt.Errorf("unclosed tool_call fence")
 		}
 		clean.WriteString(rest[:i])
 		rest = after[next:]
+		trimmed := strings.TrimSpace(after[:body])
 		var raw map[string]interface{}
-		if err := json.Unmarshal([]byte(strings.TrimSpace(after[:body])), &raw); err != nil || raw == nil {
-			continue
+		if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+			return "", nil, fmt.Errorf("malformed tool_call fence: %v", err)
+		}
+		if raw == nil {
+			return "", nil, fmt.Errorf("malformed tool_call fence: null")
 		}
 		name := toolCallName(raw)
 		if name == "" {
-			continue
+			return "", nil, fmt.Errorf("tool_call fence missing name")
 		}
 		toolCalls = append(toolCalls, ToolCall{
 			ID:   "call_" + randHex(8),
@@ -453,7 +459,27 @@ func parseToolCalls(text string) (string, []ToolCall) {
 		})
 	}
 	clean.WriteString(rest)
-	return strings.TrimSpace(clean.String()), toolCalls
+	return strings.TrimSpace(clean.String()), toolCalls, nil
+}
+
+func findToolFenceOpen(s string) int {
+	for off := 0; off < len(s); {
+		j := strings.Index(s[off:], toolFenceOpen)
+		if j < 0 {
+			return -1
+		}
+		i := off + j
+		// Treat as tool-call protocol only at line boundary (allow leading whitespace).
+		lineStart := i
+		for lineStart > 0 && (s[lineStart-1] == ' ' || s[lineStart-1] == '\t') {
+			lineStart--
+		}
+		if lineStart == 0 || s[lineStart-1] == '\n' || s[lineStart-1] == '\r' {
+			return i
+		}
+		off = i + len(toolFenceOpen)
+	}
+	return -1
 }
 
 // toolCallNameKeys 是模型写工具名时用过的键。

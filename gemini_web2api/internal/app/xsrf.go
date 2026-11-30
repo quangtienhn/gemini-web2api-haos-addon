@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -72,7 +73,7 @@ func geminiBase(authuser int) string {
 // invalidateXSRF 丢掉某个 cookie 的缓存 token，下次取会重新抓页面。
 // 同一串 cookie 的各个账号序号一起作废：cookie 一变（轮转）或 token 被拒，
 // 哪个号的缓存都不该再信。
-func invalidateXSRF(cookie string) {
+var invalidateXSRF = func(cookie string) {
 	if cookie == "" {
 		return
 	}
@@ -85,9 +86,12 @@ func invalidateXSRF(cookie string) {
 
 // getXSRF 取该 cookie（第 authuser 个号）对应的 XSRF token；命中缓存且没过期就直接返回。
 // cookie 为空（匿名）时返回空串——匿名请求不需要这个字段。
-func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
+var getXSRF = func(ctx context.Context, cookie string, authuser int, proxyURL string) (string, error) {
 	if cookie == "" {
 		return "", nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	key := xsrfKey(cookie, authuser)
 
@@ -98,7 +102,10 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 	}
 	xsrfMu.Unlock()
 
-	e, err := fetchAppTokens(cookie, authuser, proxyURL)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	e, err := fetchAppTokens(ctx, cookie, authuser, proxyURL)
 	if err != nil {
 		return "", err
 	}
@@ -109,7 +116,10 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 }
 
 // getUploadTokens 取上传要用的 Push-ID / X-Client-Pctx，跟 XSRF token 同一份缓存。
-func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx string, err error) {
+func getUploadTokens(ctx context.Context, cookie string, authuser int, proxyURL string) (pushID, pctx string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := xsrfKey(cookie, authuser)
 
 	xsrfMu.Lock()
@@ -119,7 +129,10 @@ func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx
 	}
 	xsrfMu.Unlock()
 
-	e, err := fetchAppTokens(cookie, authuser, proxyURL)
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	e, err := fetchAppTokens(ctx, cookie, authuser, proxyURL)
 	if err != nil {
 		return "", "", err
 	}
@@ -148,7 +161,10 @@ func appPageHeaders() map[string]string {
 // 免得页面里取到的 token 和后续请求来自两个不同 IP。
 // cookie 传空串就是匿名抓（页面照样返回，只是没有登录态字段）。
 // authuser>0 抓 /u/N/app，页面里的 token 才是第 N 个号的。
-func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) {
+var fetchAppPage = func(ctx context.Context, cookie string, authuser int, proxyURL string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pageURL := geminiBase(authuser) + "/app"
 	headers := appPageHeaders()
 	if cookie != "" {
@@ -157,7 +173,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 
 	var body []byte
 	if proxyURL != "" {
-		req, err := http.NewRequest("GET", pageURL, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", pageURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -178,7 +194,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 			return nil, err
 		}
 	} else {
-		req, err := fhttp.NewRequest("GET", pageURL, nil)
+		req, err := fhttp.NewRequestWithContext(ctx, "GET", pageURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -203,8 +219,8 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 }
 
 // fetchAppTokens 抓一次 /app 页面，把三个 token 一起抠出来。
-func fetchAppTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, error) {
-	body, err := fetchAppPage(cookie, authuser, proxyURL)
+func fetchAppTokens(ctx context.Context, cookie string, authuser int, proxyURL string) (xsrfEntry, error) {
+	body, err := fetchAppPage(ctx, cookie, authuser, proxyURL)
 	if err != nil {
 		return xsrfEntry{}, err
 	}

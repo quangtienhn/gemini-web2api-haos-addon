@@ -100,7 +100,10 @@ func TestToolFenceGateMatchesParse(t *testing.T) {
 	full := "让我查一下。\n```tool_call\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"London\"}}\n```\n查完了。"
 
 	streamed := feed(t, chars(full))
-	final, calls := parseToolCalls(full)
+	final, calls, err := parseToolCalls(full)
+	if err != nil {
+		t.Fatalf("parseToolCalls: %v", err)
+	}
 
 	if len(calls) != 1 || calls[0].Function.Name != "get_weather" {
 		t.Fatalf("工具调用没解析出来: %+v", calls)
@@ -120,7 +123,10 @@ const fencedArgsCall = `{"name": "write_file", "arguments": {"path": "README.md"
 // 流式发出的和最终文本要一致。
 func TestToolCallWithFencedArgs(t *testing.T) {
 	full := "写文件。\n```tool_call\n" + fencedArgsCall + "\n```\n写好了。"
-	final, calls := parseToolCalls(full)
+	final, calls, err := parseToolCalls(full)
+	if err != nil {
+		t.Fatalf("parseToolCalls: %v", err)
+	}
 	if len(calls) != 1 || calls[0].Function.Name != "write_file" {
 		t.Fatalf("工具调用没解析出来: %+v，正文 %q", calls, final)
 	}
@@ -139,20 +145,17 @@ func TestToolCallWithFencedArgs(t *testing.T) {
 	}
 }
 
-// 未闭合的围栏：闸门扣住不发，收尾时由 remainingOf 补回去，客户端不会丢内容。
+// 未闭合的围栏：闸门在流式阶段会扣住尾部；但完整响应结束时仍未闭合，
+// parseToolCalls 必须 fail-safe 报错，不能静默当普通文本 200。
 func TestToolFenceGateUnclosed(t *testing.T) {
 	full := "开始了。\n```tool_call\n{\"name\": \"f\""
 	streamed := feed(t, chars(full))
 	if streamed != "开始了。\n" {
 		t.Fatalf("扣住的部分不对: %q", streamed)
 	}
-	// parseToolCalls 对未闭合围栏不做处理，原样留在文本里
-	final, calls := parseToolCalls(full)
-	if len(calls) != 0 {
-		t.Fatalf("未闭合围栏不该解析出工具调用: %+v", calls)
-	}
-	if rest := remainingOf(final, streamed); rest == "" {
-		t.Error("收尾补发算出来是空的，扣住的内容会丢")
+	_, _, err := parseToolCalls(full)
+	if err == nil {
+		t.Fatal("unclosed tool_call fence should return error")
 	}
 }
 
@@ -198,15 +201,18 @@ func TestParseToolCallsArgsShapes(t *testing.T) {
 		{`null`, "", ""},
 	}
 	for _, c := range cases {
-		text, calls := parseToolCalls("前文\n```tool_call\n" + c.fence + "\n```")
-		if text != "前文" {
-			t.Errorf("%s: 正文 = %q", c.fence, text)
-		}
+		text, calls, err := parseToolCalls("前文\n```tool_call\n" + c.fence + "\n```")
 		if c.wantName == "" {
-			if len(calls) != 0 {
-				t.Errorf("%s: 应丢弃，得到 %+v", c.fence, calls)
+			if err == nil {
+				t.Errorf("%s: expected parse error, got text=%q calls=%+v", c.fence, text, calls)
 			}
 			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", c.fence, err)
+		}
+		if text != "前文" {
+			t.Errorf("%s: 正文 = %q", c.fence, text)
 		}
 		if len(calls) != 1 {
 			t.Fatalf("%s: 得到 %d 个调用", c.fence, len(calls))
@@ -226,9 +232,9 @@ func TestParseToolCallsArgsShapes(t *testing.T) {
 // callGemini / callGeminiConv 都要把这种结果当失败，不能回 200 + content:null。
 func TestParseToolCallsOnlyBadFenceIsEmpty(t *testing.T) {
 	for _, body := range []string{`{"arguments":{"command":"x"}}`, `{"name":`} {
-		text, calls := parseToolCalls("```tool_call\n" + body + "\n```")
-		if text != "" || len(calls) != 0 {
-			t.Errorf("body %q: got text=%q calls=%d, want empty", body, text, len(calls))
+		_, _, err := parseToolCalls("```tool_call\n" + body + "\n```")
+		if err == nil {
+			t.Errorf("body %q: expected parse error", body)
 		}
 	}
 }
