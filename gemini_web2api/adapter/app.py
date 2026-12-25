@@ -1,6 +1,13 @@
 """HTTP server for the Gemini Image Adapter.
 
 Stdlib only (no third-party runtime dependencies).
+
+Enable/Disable is controlled by the Account Manager GUI through a shared
+state file (fail-closed: only an explicit "1" enables generation).
+When a Gemini account is selected (GEMINI_SELECTED_ACCOUNT), an
+account-status safety gate additionally blocks paused/expired/unreachable
+accounts. This is status gating only, not credential binding: upstream
+authentication always uses config.UPSTREAM_API_KEY.
 """
 
 from __future__ import annotations
@@ -16,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Optional
 
 import adapter
 import config
@@ -67,6 +74,88 @@ def _check_auth(handler: BaseHTTPRequestHandler) -> bool:
         _error(handler, 401, "invalid or missing API key")
         return False
     return True
+
+
+# -- Enable/Disable state (fail-closed) + account-status safety gate --
+
+_IMAGE_ADAPTER_STATE_FILE: str = config.IMAGE_ADAPTER_STATE_FILE
+_ACCOUNT_MANAGER_URL: str = (config.GEMINI_ACCOUNT_MANAGER_URL or "http://127.0.0.1:8320").rstrip("/")
+_SELECTED_ACCOUNT: Optional[str] = config.GEMINI_SELECTED_ACCOUNT or None
+
+
+def _read_image_adapter_enabled() -> Optional[bool]:
+    """Return True/False for explicit state, None for missing/invalid/error.
+
+    None means the effective state is unknown and callers must fail closed.
+    File contents themselves are never logged.
+    """
+    try:
+        with open(_IMAGE_ADAPTER_STATE_FILE, "r") as f:
+            val = f.read().strip().lower()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning("image adapter state unreadable (%s); failing closed", type(exc).__name__)
+        return None
+    if val in ("1", "true", "yes", "enabled"):
+        return True
+    if val in ("0", "false", "no", "disabled"):
+        return False
+    return None
+
+
+def _check_account_status_url(filename: str) -> Optional[dict]:
+    """Fetch account status metadata from the Account Manager (loopback).
+
+    Returns the status dict, or None when unreachable/not found. Never
+    returns credential contents (the Manager endpoint exposes metadata only).
+    """
+    import urllib.parse
+
+    url = "{}/api/gemini/accounts/{}".format(
+        _ACCOUNT_MANAGER_URL, urllib.parse.quote(filename, safe="")
+    )
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _is_account_available(account_info: Optional[dict]) -> bool:
+    """Fail-closed availability: only explicit active/active passes."""
+    if not isinstance(account_info, dict):
+        return False
+    if account_info.get("state") != "active":
+        return False
+    if account_info.get("status") != "active":
+        return False
+    if account_info.get("disabled") is True or account_info.get("isExpired") is True:
+        return False
+    return True
+
+
+def _account_gate_block_reason() -> Optional[str]:
+    """Return a block reason when a selected account fails the safety gate.
+
+    None means generation may proceed. With no selected account the legacy
+    mode applies (no gate configured) and None is returned.
+    """
+    if not _SELECTED_ACCOUNT:
+        return None
+    info = _check_account_status_url(_SELECTED_ACCOUNT)
+    if info is None:
+        return "Account Manager unreachable or selected account not found"
+    if _is_account_available(info):
+        return None
+    if info.get("disabled") is True or info.get("state") == "paused":
+        return "Selected Gemini account is paused"
+    if info.get("isExpired") is True or info.get("status") in ("expired", "unavailable"):
+        return "Selected Gemini account authentication expired or unavailable"
+    return "Selected Gemini account is not in a usable state"
 
 
 def call_upstream_chat(prompt: str) -> dict[str, Any]:
@@ -124,7 +213,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         if self.path.split("?")[0] == "/health":
-            _json_response(self, 200, {"status": "ok", "version": ADAPTER_VERSION})
+            enabled = _read_image_adapter_enabled()
+            _json_response(self, 200, {
+                "status": "ok",
+                "version": ADAPTER_VERSION,
+                "imageAdapterEnabled": enabled is True,
+                "imageAdapterState": "enabled" if enabled is True else ("disabled" if enabled is False else "unknown"),
+            })
+            return
+        if self.path.split("?")[0] == "/v1/account-status":
+            if not _check_auth(self):
+                return
+            enabled = _read_image_adapter_enabled()
+            reason = _account_gate_block_reason()
+            _json_response(self, 200, {
+                "imageAdapterEnabled": enabled is True,
+                "imageAdapterState": "enabled" if enabled is True else ("disabled" if enabled is False else "unknown"),
+                "selectedAccount": _SELECTED_ACCOUNT,
+                "gateConfigured": bool(_SELECTED_ACCOUNT),
+                "available": enabled is True and reason is None,
+                "reason": reason,
+            })
             return
         if self.path.split("?")[0] == "/v1/models":
             if not _check_auth(self):
@@ -147,6 +256,19 @@ class Handler(BaseHTTPRequestHandler):
             _error(self, 404, "not found")
             return
         if not _check_auth(self):
+            return
+        # Fail-closed Enable/Disable check before any upstream call.
+        enabled = _read_image_adapter_enabled()
+        if enabled is False:
+            _error(self, 400, "Gemini Image Adapter is disabled. Enable via Account Manager to generate images.")
+            return
+        if enabled is None:
+            _error(self, 503, "Gemini Image Adapter state is missing, invalid, or unreadable (fail-closed). Set the state explicitly via Account Manager.")
+            return
+        # Account-status safety gate (only when an account is selected).
+        gate_reason = _account_gate_block_reason()
+        if gate_reason is not None:
+            _error(self, 400, "Gemini account unavailable: {}. Resume the selected account or select a different one in Account Manager.".format(gate_reason))
             return
         t0 = time.time()
         try:
